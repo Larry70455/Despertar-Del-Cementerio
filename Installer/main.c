@@ -92,6 +92,114 @@ void ErrorExit(int milisecs, char *fmt, ...)
     sceKernelSleepThread();
 }
 
+
+////////////////////////////////////////////////////////////////////
+// Install root selection (ms0: normally, ef0: fallback on PSP Go)
+
+static char g_root[8] = "ms0:";   // device the DC files get installed to
+static int  g_raw_ipl_ok = 1;     // only write the MS IPL when installing to a real ms0:
+
+// Builds "<root>/TM/DCARK<suffix>". Rotating buffers so several calls can be used in one expression.
+static char *DCP(const char *suffix)
+{
+    static char bufs[4][192];
+    static int idx = 0;
+    char *b = bufs[idx];
+    idx = (idx + 1) % 4;
+    snprintf(b, sizeof(bufs[0]), "%s/TM/DCARK%s", g_root, suffix);
+    return b;
+}
+
+// Builds "<root><suffix>".
+static char *ROOTP(const char *suffix)
+{
+    static char bufs[4][192];
+    static int idx = 0;
+    char *b = bufs[idx];
+    idx = (idx + 1) % 4;
+    snprintf(b, sizeof(bufs[0]), "%s%s", g_root, suffix);
+    return b;
+}
+
+// Returns 0 if we can create a folder and write+read back a file on the given device.
+// Returns a negative error code otherwise.
+static int ProbeWritable(const char *root)
+{
+    char dir[64], file[80];
+    const char data[8] = "DCARK";
+    char back[8] = {0};
+
+    snprintf(dir, sizeof(dir), "%s/TM", root);
+    snprintf(file, sizeof(file), "%s/.dcwrite.tmp", dir);
+
+    int r = sceIoMkdir(dir, 0777);
+    if (r < 0 && (unsigned int)r != 0x80010011) // already exists is fine
+    {
+        SceIoStat st;
+        if (sceIoGetstat(dir, &st) < 0 || !FIO_S_ISDIR(st.st_mode))
+            return r;
+    }
+
+    SceUID fd = sceIoOpen(file, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd < 0)
+        return fd;
+    int w = sceIoWrite(fd, data, sizeof(data));
+    sceIoClose(fd);
+    if (w != (int)sizeof(data))
+    {
+        sceIoRemove(file);
+        return -1;
+    }
+
+    fd = sceIoOpen(file, PSP_O_RDONLY, 0);
+    if (fd < 0)
+    {
+        sceIoRemove(file);
+        return fd;
+    }
+    int rd = sceIoRead(fd, back, sizeof(data));
+    sceIoClose(fd);
+    sceIoRemove(file);
+
+    if (rd != (int)sizeof(data) || memcmp(back, data, sizeof(data)) != 0)
+        return -2;
+
+    return 0;
+}
+
+// Picks ms0: if writable (original behaviour). On a Go with no usable ms0: falls back to ef0:.
+static void SelectInstallRoot(void)
+{
+    // ARK_DC_PATH comes from the ARK SDK headers. All paths here assume it is "ms0:/TM/DCARK".
+    // Refuse to continue (before writing anything) if that assumption is wrong.
+    if (strcmp(ARK_DC_PATH, "ms0:/TM/DCARK") != 0)
+    {
+        ErrorExit(1000, "Unexpected install path %s.\n", ARK_DC_PATH);
+    }
+
+    int res_ms = ProbeWritable("ms0:");
+    if (res_ms == 0)
+    {
+        strcpy(g_root, "ms0:");
+        g_raw_ipl_ok = 1;
+        return;
+    }
+
+    if (go)
+    {
+        int res_ef = ProbeWritable("ef0:");
+        if (res_ef == 0)
+        {
+            strcpy(g_root, "ef0:");
+            g_raw_ipl_ok = 0; // never write the MS IPL sectors when not on a real ms0:
+            return;
+        }
+        ErrorExit(1000, "Cannot write to ms0: (0x%08X) or ef0: (0x%08X).\n", res_ms, res_ef);
+    }
+
+    ErrorExit(1000, "Cannot write to ms0: (0x%08X).\n", res_ms);
+}
+
 ////////////////////////////////////////////////////////////////////
 // File helpers
 
@@ -109,14 +217,16 @@ int CopyFile(char* orig, char* dest){
         sceIoClose(fdr);
         return fdw;
     }
+    int ret = 0;
     while (1){
         int read = sceIoRead(fdr, buf, BUF_SIZE);
-        if (read <= 0) break;
-        sceIoWrite(fdw, buf, read);
+        if (read < 0) { ret = read; break; }
+        if (read == 0) break;
+        if (sceIoWrite(fdw, buf, read) != read) { ret = -1; break; }
     }
     sceIoClose(fdr);
-    sceIoClose(fdw);
-    return 0;
+    if (sceIoClose(fdw) < 0 && ret == 0) ret = -1;
+    return ret;
 }
 
 void* ReadWholeFile(const char* path, size_t* size)
@@ -290,7 +400,8 @@ static const char* cipl_paths[] = {
 
 static const char* tm_paths[] = {
     "TM.PKG",
-    "ms0:/PSP/GAME/TimeMachine/TM.PKG"
+    "ms0:/PSP/GAME/TimeMachine/TM.PKG",
+    "ef0:/PSP/GAME/TimeMachine/TM.PKG"
 };
 
 static const char* pbp_paths[] = {
@@ -456,7 +567,7 @@ void ExtractPrxs(int cbFile, SceUID fd)
 
         				if (found) {
         					if (strncmp(name, "flash0", 6) == 0) {
-        						sprintf(szDataPath, ARK_DC_PATH "/%s", name + 8);
+        						sprintf(szDataPath, "%s/%s", DCP(""), name + 8);
 
         						res = WriteFile(szDataPath, g_dataOut2, cbExpanded);
         						if (res != cbExpanded) {
@@ -486,14 +597,14 @@ void ExtractPrxs(int cbFile, SceUID fd)
 
         							if (is2g)
         							{
-        								if (WriteFile(ARK_DC_PATH "/ipl_02g.bin", g_dataOut2, cbExpanded) != (cbExpanded))
+        								if (WriteFile(DCP("/ipl_02g.bin"), g_dataOut2, cbExpanded) != (cbExpanded))
         								{
         									ErrorExit(1000, "Error writing 02g ipl.\n");
         								}
         							}
         							else
         							{
-        								if (WriteFile(ARK_DC_PATH "/ipl_01g.bin", g_dataOut2, cbExpanded) != (cbExpanded))
+        								if (WriteFile(DCP("/ipl_01g.bin"), g_dataOut2, cbExpanded) != (cbExpanded))
         								{
         									ErrorExit(1000, "Error writing 01g ipl.\n");
         								}
@@ -515,14 +626,14 @@ void ExtractPrxs(int cbFile, SceUID fd)
 
         							if (is2g)
         							{
-        								if (WriteFile(ARK_DC_PATH "/nandipl_02g.bin", g_dataOut2, cb2) != (cb2))
+        								if (WriteFile(DCP("/nandipl_02g.bin"), g_dataOut2, cb2) != (cb2))
         								{
         									ErrorExit(1000, "Error writing 02g ipl.\n");
         								}
         							}
         							else
         							{
-        								if (WriteFile(ARK_DC_PATH "/nandipl_01g.bin", g_dataOut2, cb2) != (cb2))
+        								if (WriteFile(DCP("/nandipl_01g.bin"), g_dataOut2, cb2) != (cb2))
         								{
         									ErrorExit(1000, "Error writing 01g ipl.\n");
         								}
@@ -542,14 +653,14 @@ void ExtractPrxs(int cbFile, SceUID fd)
         							
         							char iplpath[256];
         							char* iplname = strstr(name, "ipl_");
-        							sprintf(iplpath, "%s/%s", ARK_DC_PATH, iplname);
+        							sprintf(iplpath, "%s/%s", DCP(""), iplname);
 
         							char* ext = strstr(iplpath, ".ipl");
         							if (ext) strcpy(ext, ".bin");
 
         							if (WriteFile(iplpath, g_dataOut2, cbExpanded) != (cbExpanded))
         							{
-        								sprintf(iplpath, "Error writing %s/%s", ARK_DC_PATH, iplname);
+        								sprintf(iplpath, "Error writing %s/%s", DCP(""), iplname);
         								ErrorExit(1000, iplpath);
         							}
         						}
@@ -687,7 +798,7 @@ static void Extract661Modules()
         ErrorExit(1000, "Error decoding lflash_fatfmt_updater.prx: %p\n", g_dataPSAR);
     }
 
-    if (WriteFile(ARK_DC_PATH "/kd/lflash_fatfmt_updater.prx", g_dataOut, size) != size)
+    if (WriteFile(DCP("/kd/lflash_fatfmt_updater.prx"), g_dataOut, size) != size)
     {
         ErrorExit(1000, "Error writing lflash_fatfmt_updater.prx.\n");
     }
@@ -712,7 +823,7 @@ static void Extract661Modules()
         ErrorExit(1000, "Error decoding lfatfs_updater.prx\n");
     }
 
-    if (WriteFile(ARK_DC_PATH "/kd/lfatfs_updater.prx", g_dataOut, size) != size)
+    if (WriteFile(DCP("/kd/lfatfs_updater.prx"), g_dataOut, size) != size)
     {
         ErrorExit(1000, "Error writing lfatfs_updater.prx.\n");
     }
@@ -737,7 +848,7 @@ static void Extract661Modules()
         ErrorExit(1000, "Error decoding emc_sm_updater.prx\n");
     }
     
-    if (WriteFile(ARK_DC_PATH "/kd/emc_sm_updater.prx", g_dataOut, size) != size)
+    if (WriteFile(DCP("/kd/emc_sm_updater.prx"), g_dataOut, size) != size)
     {
         ErrorExit(1000, "Error writing emc_sm_updater.prx.\n");
     }
@@ -796,11 +907,11 @@ static void Extract661PSAR()
 
 static void WriteTimeMachineFiles()
 {
-    if (CopyFile(ARK_DC_PATH "/msipl.old", ARK_DC_PATH "/payload_01g.bin") < 0){
+    if (CopyFile(DCP("/msipl.old"), DCP("/payload_01g.bin")) < 0){
         ErrorExit(1000, "Error copying payload_01g.bin");
     }
 
-    if (CopyFile(ARK_DC_PATH "/msipl.old", ARK_DC_PATH "/payload_02g.bin") < 0){
+    if (CopyFile(DCP("/msipl.old"), DCP("/payload_02g.bin")) < 0){
         ErrorExit(1000, "Error copying payload_02g.bin");
     }
 }
@@ -808,43 +919,43 @@ static void WriteTimeMachineFiles()
 static void WriteDCFiles()
 {
     
-    if (CopyFile("usbdevice.prx", ARK_DC_PATH "/kd/usbdevice.prx") < 0
-            && CopyFile("ms0:/PSP/LIBS/usbdevice.prx", ARK_DC_PATH "/kd/usbdevice.prx") < 0){
+    if (CopyFile("usbdevice.prx", DCP("/kd/usbdevice.prx")) < 0
+            && CopyFile("ms0:/PSP/LIBS/usbdevice.prx", DCP("/kd/usbdevice.prx")) < 0){
         ErrorExit(1000, "Error copying usbdevice.prx");
     }
 
-    if (CopyFile("iop.prx", ARK_DC_PATH "/kd/iop.prx") < 0
-            && CopyFile("ms0:/PSP/LIBS/iop.prx", ARK_DC_PATH "/kd/iop.prx") < 0){
+    if (CopyFile("iop.prx", DCP("/kd/iop.prx")) < 0
+            && CopyFile("ms0:/PSP/LIBS/iop.prx", DCP("/kd/iop.prx")) < 0){
         ErrorExit(1000, "Error copying iop.prx");
     }
 
-    if (CopyFile("ipl_update.prx", ARK_DC_PATH "/kd/ipl_update.prx") < 0
-            && CopyFile("ms0:/PSP/LIBS/ipl_update.prx", ARK_DC_PATH "/kd/ipl_update.prx") < 0){
+    if (CopyFile("ipl_update.prx", DCP("/kd/ipl_update.prx")) < 0
+            && CopyFile("ms0:/PSP/LIBS/ipl_update.prx", DCP("/kd/ipl_update.prx")) < 0){
         ErrorExit(1000, "Error copying ipl_update.prx");
     }
 
-    if (CopyFile("pspdecrypt.prx", ARK_DC_PATH "/kd/pspdecrypt.prx") < 0
-            && CopyFile("ms0:/PSP/LIBS/pspdecrypt.prx", ARK_DC_PATH "/kd/pspdecrypt.prx") < 0){
+    if (CopyFile("pspdecrypt.prx", DCP("/kd/pspdecrypt.prx")) < 0
+            && CopyFile("ms0:/PSP/LIBS/pspdecrypt.prx", DCP("/kd/pspdecrypt.prx")) < 0){
         ErrorExit(1000, "Error copying pspdecrypt.prx");
     }
 
-    if (CopyFile("idsregeneration.prx", ARK_DC_PATH "/kd/idsregeneration.prx") < 0
-            && CopyFile("ms0:/PSP/LIBS/idsregeneration.prx", ARK_DC_PATH "/kd/idsregeneration.prx") < 0){
+    if (CopyFile("idsregeneration.prx", DCP("/kd/idsregeneration.prx")) < 0
+            && CopyFile("ms0:/PSP/LIBS/idsregeneration.prx", DCP("/kd/idsregeneration.prx")) < 0){
         ErrorExit(1000, "Error copying idsregeneration.prx");
     }
 
-    if (CopyFile("lflash_fdisk.prx", ARK_DC_PATH "/kd/lflash_fdisk.prx") < 0
-            && CopyFile("ms0:/PSP/LIBS/lflash_fdisk.prx", ARK_DC_PATH "/kd/lflash_fdisk.prx") < 0){
+    if (CopyFile("lflash_fdisk.prx", DCP("/kd/lflash_fdisk.prx")) < 0
+            && CopyFile("ms0:/PSP/LIBS/lflash_fdisk.prx", DCP("/kd/lflash_fdisk.prx")) < 0){
         ErrorExit(1000, "Error copying lflash_fdisk.prx");
     }
 
-    if (CopyFile("intraFont-vlf.prx", ARK_DC_PATH "/vsh/module/intrafont.prx") < 0
-            && CopyFile("ms0:/PSP/LIBS/intraFont-vlf.prx", ARK_DC_PATH "/vsh/module/intrafont.prx") < 0){
+    if (CopyFile("intraFont-vlf.prx", DCP("/vsh/module/intrafont.prx")) < 0
+            && CopyFile("ms0:/PSP/LIBS/intraFont-vlf.prx", DCP("/vsh/module/intrafont.prx")) < 0){
         ErrorExit(1000, "Error copying intrafont.prx");
     }
 
-    if (CopyFile("vlf.prx", ARK_DC_PATH "/vsh/module/vlf.prx") < 0
-            && CopyFile("ms0:/PSP/LIBS/vlf.prx", ARK_DC_PATH "/vsh/module/vlf.prx") < 0){
+    if (CopyFile("vlf.prx", DCP("/vsh/module/vlf.prx")) < 0
+            && CopyFile("ms0:/PSP/LIBS/vlf.prx", DCP("/vsh/module/vlf.prx")) < 0){
         ErrorExit(1000, "Error copying vlf.prx");
     }
 }
@@ -930,6 +1041,8 @@ int install_iplloader()
     int type;
     int free_sectors;
 
+    if (g_raw_ipl_ok)
+    {
     SetStatus("Installing iplloader... ");
 
     res = ReadSector(0, g_dataOut, 1);
@@ -960,23 +1073,36 @@ int install_iplloader()
 
     if (g_cancel)
         CancelInstall();
-
-    int msipl_size = 0;
-    void* msipl_buf = ReadWholeFile(ARK_DC_PATH "/msipl.bin", &msipl_size);
-    res = WriteSector(0x10, msipl_buf, 32);
-    free(msipl_buf);
-    if (res != 32)
-    {
-        ErrorExit(1000, "Error 0x%08X in WriteSector.\n", res);
     }
 
-    char *default_config = "NOTHING = \"ms0:/TM/DCARK/tm_mloader.bin\";";
+    char default_config[96];
+    snprintf(default_config, sizeof(default_config), "NOTHING = \"%s/TM/DCARK/tm_mloader.bin\";", g_root);
+
+    if (g_raw_ipl_ok)
+    {
+        int msipl_size = 0;
+        void* msipl_buf = ReadWholeFile(DCP("/msipl.bin"), &msipl_size);
+        if (!msipl_buf || msipl_size < 32 * 512)
+        {
+            ErrorExit(1000, "Cannot read msipl.bin.\n");
+        }
+        res = WriteSector(0x10, msipl_buf, 32);
+        free(msipl_buf);
+        if (res != 32)
+        {
+            ErrorExit(1000, "Error 0x%08X in WriteSector.\n", res);
+        }
+    }
+    else
+    {
+        SetStatus("Skipping MS IPL (internal storage)...");
+    }
 
     SceIoStat stat;
 
-    if (sceIoGetstat("ms0:/TM/config.txt", &stat) < 0)
+    if (sceIoGetstat(ROOTP("/TM/config.txt"), &stat) < 0)
     {
-        WriteFile("ms0:/TM/config.txt", default_config, strlen(default_config));
+        WriteFile(ROOTP("/TM/config.txt"), default_config, strlen(default_config));
         return 0;
     }
     
@@ -1042,8 +1168,11 @@ int install_thread(SceSize args, void *argp)
 
     sceIoChdir(boot_path);
     const char *tm_package = findPath(tm_paths, NELEMS(tm_paths));
-    if (ExtractTimeMachineFiles(tm_package, 0) < 0)
+    if (ExtractTimeMachineFiles(tm_package, 0, NULL) < 0)
         ErrorExit(1000, "Invalid TM.PKG or missing DC modules.\n");
+
+    // Decide where to install (ms0:, or ef0: on a Go) and verify it is writable BEFORE touching anything.
+    SelectInstallRoot();
     
     vlfGuiRemoveText(begin_install_text);
     install_status = vlfGuiAddText(80, 100, "Creating directories...");
@@ -1052,26 +1181,26 @@ int install_thread(SceSize args, void *argp)
     progress_text = vlfGuiAddText(240, 148, "0%");
     vlfGuiSetTextAlignment(progress_text, VLF_ALIGNMENT_CENTER);
 
-    sceIoMkdir("ms0:/TM", 0777);
-    sceIoMkdir(ARK_DC_PATH, 0777);
-    sceIoMkdir(ARK_DC_PATH "/codepage", 0777);
-    sceIoMkdir(ARK_DC_PATH "/data", 0777);
-    sceIoMkdir(ARK_DC_PATH "/data/cert", 0777);
-    sceIoMkdir(ARK_DC_PATH "/data/cert", 0777);
-    sceIoMkdir(ARK_DC_PATH "/dic", 0777);
-    sceIoMkdir(ARK_DC_PATH "/font", 0777);
-    sceIoMkdir(ARK_DC_PATH "/gps", 0777);
-    sceIoMkdir(ARK_DC_PATH "/kd", 0777);
-    sceIoMkdir(ARK_DC_PATH "/kd/resource", 0777);
-    sceIoMkdir(ARK_DC_PATH "/net", 0777);
-    sceIoMkdir(ARK_DC_PATH "/net/http", 0777);
-    sceIoMkdir(ARK_DC_PATH "/vsh", 0777);
-    sceIoMkdir(ARK_DC_PATH "/vsh/etc", 0777);
-    sceIoMkdir(ARK_DC_PATH "/vsh/module", 0777);
-    sceIoMkdir(ARK_DC_PATH "/vsh/resource", 0777);
-    sceIoMkdir(ARK_DC_PATH "/vsh/theme", 0777);
-    sceIoMkdir(ARK_DC_PATH "/registry", 0777);
-    sceIoMkdir(ARK_DC_PATH "/" DEFAULT_ARK_FOLDER, 0777);
+    sceIoMkdir(ROOTP("/TM"), 0777);
+    sceIoMkdir(DCP(""), 0777);
+    sceIoMkdir(DCP("/codepage"), 0777);
+    sceIoMkdir(DCP("/data"), 0777);
+    sceIoMkdir(DCP("/data/cert"), 0777);
+    sceIoMkdir(DCP("/data/cert"), 0777);
+    sceIoMkdir(DCP("/dic"), 0777);
+    sceIoMkdir(DCP("/font"), 0777);
+    sceIoMkdir(DCP("/gps"), 0777);
+    sceIoMkdir(DCP("/kd"), 0777);
+    sceIoMkdir(DCP("/kd/resource"), 0777);
+    sceIoMkdir(DCP("/net"), 0777);
+    sceIoMkdir(DCP("/net/http"), 0777);
+    sceIoMkdir(DCP("/vsh"), 0777);
+    sceIoMkdir(DCP("/vsh/etc"), 0777);
+    sceIoMkdir(DCP("/vsh/module"), 0777);
+    sceIoMkdir(DCP("/vsh/resource"), 0777);
+    sceIoMkdir(DCP("/vsh/theme"), 0777);
+    sceIoMkdir(DCP("/registry"), 0777);
+    sceIoMkdir(DCP("/" DEFAULT_ARK_FOLDER), 0777);
 
     if (g_cancel)
         CancelInstall();
@@ -1095,23 +1224,23 @@ int install_thread(SceSize args, void *argp)
 
     // Install DC files
     SetStatus("Extracting " DC10_ARK);
-    extractArchive(DC10_ARK, ARK_DC_PATH);
+    extractArchive(DC10_ARK, DCP(""));
 
     // Install ARK files
     SetStatus("Extracting " FLASH0_ARK);
-    extractArchive(findPath(flash0_paths, NELEMS(flash0_paths)), ARK_DC_PATH);
+    extractArchive(findPath(flash0_paths, NELEMS(flash0_paths)), DCP(""));
     CopyFile(DEFAULT_ARK_PATH VSH_MENU, VSH_MENU_DC);
 
     // Install cIPL files
     SetStatus("Extracting " CIPL_ARK);
-    extractArchive(findPath(cipl_paths, NELEMS(cipl_paths)), ARK_DC_PATH);
+    extractArchive(findPath(cipl_paths, NELEMS(cipl_paths)), DCP(""));
 
     sceKernelDelayThread(250000);
     SetProgress(98, 1);
 
     SetStatus("Writing Time Machine files...");
 
-    if (ExtractTimeMachineFiles(tm_package, 1) < 0)
+    if (ExtractTimeMachineFiles(tm_package, 1, g_root) < 0)
         ErrorExit(1000, "Error extracting Time Machine files from TM.PKG.\n");
     WriteTimeMachineFiles();
 
@@ -1130,7 +1259,7 @@ int install_thread(SceSize args, void *argp)
     if (g_cancel)
         CancelInstall();
 
-    if (WriteFile(ARK_DC_PATH "/registry/system.dreg", g_dataOut, i) != i)
+    if (WriteFile(DCP("/registry/system.dreg"), g_dataOut, i) != i)
     {
         ErrorExit(1000, "Error writing system.dreg.\n");
     }
@@ -1144,7 +1273,7 @@ int install_thread(SceSize args, void *argp)
     if (g_cancel)
         CancelInstall();
     
-    if (WriteFile(ARK_DC_PATH "/registry/system.ireg", g_dataOut, i) != i)
+    if (WriteFile(DCP("/registry/system.ireg"), g_dataOut, i) != i)
     {
         ErrorExit(1000, "Error writing system.ireg.\n");
     }
@@ -1152,7 +1281,7 @@ int install_thread(SceSize args, void *argp)
     i = ReadFile("flash2:/act.dat", 0, g_dataOut, SMALL_BUFFER_SIZE);
     if (i > 0)
     {
-        if (WriteFile(ARK_DC_PATH "/act.dat", g_dataOut, i) != i)
+        if (WriteFile(DCP("/act.dat"), g_dataOut, i) != i)
         {
         	ErrorExit(1000, "Error writing act.dat.\n");
         }
@@ -1176,6 +1305,10 @@ int install_thread(SceSize args, void *argp)
     strcpy(text, "");
     strcat(text, "\n");
     strcat(text, "Installation completed.");
+    if (!g_raw_ipl_ok)
+    {
+        strcat(text, "\nFiles were installed to internal storage (ef0:).\nBoot IPL was NOT modified.");
+    }
 
     sceKernelDelayThread(100000);
     vlfGuiAddEventHandler(0, -1, OnInstallFinish, &key_install);

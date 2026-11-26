@@ -11,7 +11,7 @@ static const char *tm_files[] = {
     "/TM/DCARK/tmhlpr.prx"
 };
 
-int ExtractTimeMachineFiles(const char *archive, int install)
+int ExtractTimeMachineFiles(const char *archive, int install, const char *root)
 {
     unsigned char buffer[16 * 1024];
     SceOff offsets[3];
@@ -57,7 +57,10 @@ int ExtractTimeMachineFiles(const char *archive, int install)
         goto done;
     if (install) {
         for (int i = 0; i < 3; i++) {
-            char path[64] = "ms0:";
+            char path[64];
+            if (!root || strlen(root) + strlen(tm_files[i]) >= sizeof(path))
+                goto done;
+            strcpy(path, root);
             strcat(path, tm_files[i]);
             if (sceIoLseek(fd, offsets[i], PSP_SEEK_SET) != offsets[i])
                 goto done;
