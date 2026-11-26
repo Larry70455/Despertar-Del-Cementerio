@@ -97,6 +97,7 @@ void ErrorExit(int milisecs, char *fmt, ...)
 // Install root selection (ms0: normally, ef0: fallback on PSP Go)
 
 static char g_root[8] = "ms0:";   // device the DC files get installed to
+static int  g_raw_skip_code = 0;  // error from msstor0: when the IPL step was skipped
 static int  g_raw_ipl_ok = 1;     // only write the MS IPL when installing to a real ms0:
 
 // Builds "<root>/TM/DCARK<suffix>". Rotating buffers so several calls can be used in one expression.
@@ -1046,10 +1047,21 @@ int install_iplloader()
     SetStatus("Installing iplloader... ");
 
     res = ReadSector(0, g_dataOut, 1);
-    if (res != 1)
+    if (res != 1 && go)
+    {
+        // On a Go the raw Memory Stick device may not exist (e.g. no M2 / internal storage only).
+        // We only READ here, nothing has been written to it. Skip the boot sector write safely.
+        g_raw_ipl_ok = 0;
+        g_raw_skip_code = res;
+    }
+    else if (res != 1)
     {
         ErrorExit(1000, "Error 0x%08X in ReadSector.\n", res);
     }
+    }
+
+    if (g_raw_ipl_ok)
+    {
 
     abs_sec   = g_dataOut[0x1c6]|(g_dataOut[0x1c7]<<8)|(g_dataOut[0x1c8]<<16)|(g_dataOut[0x1c9]<<24);
     ttl_sec   = g_dataOut[0x1ca]|(g_dataOut[0x1cb]<<8)|(g_dataOut[0x1cc]<<16)|(g_dataOut[0x1cd]<<24);
@@ -1095,7 +1107,7 @@ int install_iplloader()
     }
     else
     {
-        SetStatus("Skipping MS IPL (internal storage)...");
+        SetStatus("Skipping MS IPL (no raw ms device)...");
     }
 
     SceIoStat stat;
@@ -1307,7 +1319,9 @@ int install_thread(SceSize args, void *argp)
     strcat(text, "Installation completed.");
     if (!g_raw_ipl_ok)
     {
-        strcat(text, "\nFiles were installed to internal storage (ef0:).\nBoot IPL was NOT modified.");
+        char note[160];
+        snprintf(note, sizeof(note), "\nFiles installed to %s\nBoot IPL was NOT modified (0x%08X).", g_root, g_raw_skip_code);
+        strcat(text, note);
     }
 
     sceKernelDelayThread(100000);
